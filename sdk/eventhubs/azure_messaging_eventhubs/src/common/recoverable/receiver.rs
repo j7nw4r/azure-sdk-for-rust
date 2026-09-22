@@ -8,7 +8,8 @@ use crate::common::retry::{
 };
 use azure_core::{error::ErrorKind as AzureErrorKind, http::Url, time::Duration, tracing::Span};
 use azure_core_amqp::{
-    error::Result, AmqpError, AmqpReceiverApis, AmqpReceiverOptions, AmqpSession, AmqpSource,
+    error::{AmqpErrorKind, Result},
+    AmqpError, AmqpReceiverApis, AmqpReceiverOptions, AmqpSession, AmqpSource,
 };
 use futures::{select, FutureExt};
 use std::sync::{Arc, Weak};
@@ -170,6 +171,20 @@ impl RecoverableReceiver {
         ))
     }
 
+    /// Whether `error` is the one [`Self::receive_timeout_error`] builds: an
+    /// I/O error whose cause is `std::io::ErrorKind::TimedOut`. Kept beside the
+    /// constructor so the two cannot drift apart.
+    pub(crate) fn is_receive_timeout(error: &AmqpError) -> bool {
+        match error.kind() {
+            AmqpErrorKind::AzureCore(e) => {
+                e.kind() == &AzureErrorKind::Io
+                    && e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+            }
+            _ => false,
+        }
+    }
+
     /// Wraps an `ensure_receiver` failure so the original error stays reachable
     /// through the source chain.
     ///
@@ -267,10 +282,8 @@ mod tests {
     };
     use azure_core::http::Url;
     use azure_core_amqp::{
-        error::{AmqpErrorCondition, AmqpErrorKind},
-        message::AmqpSourceFilter,
-        AmqpDescribed, AmqpDescribedError, AmqpReceiverOptions, AmqpSource, AmqpTransport,
-        ReceiverCreditMode,
+        error::AmqpErrorCondition, message::AmqpSourceFilter, AmqpDescribed, AmqpDescribedError,
+        AmqpReceiverOptions, AmqpSource, AmqpTransport, ReceiverCreditMode,
     };
     use azure_core_test::credentials::MockCredential;
     use fe2o3_amqp::{
