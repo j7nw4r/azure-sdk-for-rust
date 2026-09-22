@@ -69,6 +69,7 @@ pub struct EventProcessor {
     next_partition_client_sender: Sender<Arc<PartitionClient>>,
     client_details: ConsumerClientDetails,
     prefetch: u32,
+    receive_timeout: Option<Duration>,
     update_interval: Duration,
     start_positions: StartPositions,
     is_running: std::sync::Mutex<bool>,
@@ -84,6 +85,7 @@ struct EventProcessorOptions {
     update_interval: Duration,
     start_positions: StartPositions,
     prefetch: u32,
+    receive_timeout: Option<Duration>,
     partition_ids: Vec<String>,
 }
 
@@ -273,6 +275,7 @@ impl EventProcessor {
             ))),
             client_details,
             prefetch: options.prefetch,
+            receive_timeout: options.receive_timeout,
             update_interval: options.update_interval,
             start_positions: options.start_positions,
             next_partition_client_sender: sender,
@@ -648,7 +651,7 @@ impl EventProcessor {
                     start_position: Some(start_position),
                     prefetch: Some(self.prefetch),
                     owner_level: Some(PROCESSOR_OWNER_LEVEL),
-                    ..Default::default()
+                    receive_timeout: self.receive_timeout,
                 }),
             )
             .await;
@@ -910,6 +913,7 @@ pub mod builders {
         start_positions: Option<StartPositions>,
         max_partition_count: Option<usize>,
         prefetch: Option<u32>,
+        receive_timeout: Option<Duration>,
         load_balancing_strategy: Option<super::ProcessorStrategy>,
         partition_expiration_duration: Option<Duration>,
     }
@@ -976,6 +980,61 @@ pub mod builders {
         /// Sets the prefetch count for the event processor.
         pub fn with_prefetch(mut self, prefetch: u32) -> Self {
             self.prefetch = Some(prefetch);
+            self
+        }
+
+        /// Sets the receive timeout for the partition clients of the event processor.
+        ///
+        /// The processor opens every partition receiver with this timeout, so a
+        /// partition client's `stream_events` stream yields an error after that
+        /// long with no event on its attached link. The error's source is a
+        /// [`std::io::Error`] with [`std::io::ErrorKind::TimedOut`]. The receiver
+        /// stays open, and a new call to `stream_events` continues on the same
+        /// link, so the timeout works as a periodic "still connected, nothing to
+        /// receive" signal in the same way as `MaximumWaitTime` in the .NET
+        /// processor and `max_wait_time` in the Python one. It does not apply while
+        /// the receiver re-attaches a broken link, so a stream that stops yielding
+        /// timeouts is a stream whose receive is stuck.
+        ///
+        /// The default is no timeout: a stream waits for an event indefinitely.
+        ///
+        /// # Examples
+        ///
+        /// ```no_run
+        /// use azure_core::time::Duration;
+        /// use azure_messaging_eventhubs::{CheckpointStore, ConsumerClient, EventProcessor};
+        /// use futures::StreamExt;
+        /// use std::sync::Arc;
+        ///
+        /// async fn receive_with_liveness(consumer_client: ConsumerClient, checkpoint_store: impl CheckpointStore + Send + Sync + 'static) -> Result<(), Box<dyn std::error::Error>> {
+        ///     let processor = EventProcessor::builder()
+        ///         .with_receive_timeout(Duration::seconds(30))
+        ///         .build(consumer_client, Arc::new(checkpoint_store))
+        ///         .await?;
+        ///     let partition_client = processor.next_partition_client().await?;
+        ///     loop {
+        ///         let mut events = partition_client.stream_events();
+        ///         while let Some(event) = events.next().await {
+        ///             match event {
+        ///                 Ok(event) => println!("received {:?}", event.sequence_number()),
+        ///                 Err(e) if is_receive_timeout(&e) => {
+        ///                     println!("no event for 30 seconds, still connected");
+        ///                     break; // a new stream continues on the same receiver
+        ///                 }
+        ///                 Err(e) => return Err(e.into()),
+        ///             }
+        ///         }
+        ///     }
+        /// }
+        ///
+        /// fn is_receive_timeout(error: &azure_messaging_eventhubs::EventHubsError) -> bool {
+        ///     std::iter::successors(std::error::Error::source(error), |e| e.source())
+        ///         .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        ///         .any(|e| e.kind() == std::io::ErrorKind::TimedOut)
+        /// }
+        /// ```
+        pub fn with_receive_timeout(mut self, receive_timeout: Duration) -> Self {
+            self.receive_timeout = Some(receive_timeout);
             self
         }
 
@@ -1056,6 +1115,7 @@ pub mod builders {
                     update_interval,
                     start_positions: self.start_positions.unwrap_or_default(),
                     prefetch: self.prefetch.unwrap_or(DEFAULT_PREFETCH),
+                    receive_timeout: self.receive_timeout,
                     partition_ids: eh_properties.partition_ids,
                 },
             )
@@ -1110,6 +1170,7 @@ mod tests {
                 update_interval: Duration::seconds(30),
                 start_positions: StartPositions::default(),
                 prefetch: 300,
+                receive_timeout: None,
                 partition_ids: partition_ids.iter().map(|id| id.to_string()).collect(),
             },
         )
